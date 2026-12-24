@@ -25,10 +25,34 @@ You can choose images from:
 ---
 
 ## ⚡ Installation
-- **Crates**: `cargo install nasa-wallpaper`
-- **Manual**: download the executable that matches your operating system and architecture from the [Releases](https://github.com/davidpob99/nasa-wallpaper/releases) page or downloa d
-Open a terminal and simply run it.
-- **Arch Linux**: you can install it directly from the [AUR](https://aur.archlinux.org/packages/nasa-wallpaper/).
+
+* **Windows (PowerShell):**
+
+  ```powershell
+  irm https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.ps1 | iex
+  ```
+
+  Uninstall:
+
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.ps1))) -Uninstall
+  ```
+
+* **Linux & macOS (`curl | sh`):**
+
+  ```sh
+  curl -fsSL https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.sh | sh
+  ```
+
+  Uninstall:
+
+  ```sh
+  curl -fsSL https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.sh | sh -s -- --uninstall
+  ```
+
+* **Crates:** `cargo install nasa-wallpaper`
+* **Manual:** download the executable for your OS and architecture from the [Releases](https://github.com/solarisin/nasa-wallpaper/releases) page.
+* **Arch Linux:** install directly from the [AUR](https://aur.archlinux.org/packages/nasa-wallpaper/).
 
 ---
 
@@ -105,6 +129,33 @@ The compiled binary will be available under `target/release/`.
   ```bash
   nasa-wallpaper help
   ```
+
+### ⏰ Automatic Scheduling (Windows & Linux)
+
+You can schedule `nasa-wallpaper` to refresh your desktop background automatically without administrator/root privileges:
+
+* **Daily refresh** at 09:00 local time (default):
+
+  ```bash
+  nasa-wallpaper schedule install --daily 09:00 -- apod
+  ```
+
+* **Recurring interval** with custom options (and optional logon/login trigger):
+
+  ```bash
+  nasa-wallpaper schedule install --every 1h --on-logon -- --mode fit nasa_image -q nebula
+  ```
+
+* **Inspect status** or **remove** the schedule:
+
+  ```bash
+  nasa-wallpaper schedule status
+  nasa-wallpaper schedule uninstall
+  ```
+
+**Platform notes:**
+* **Windows:** Registers a per-user Task Scheduler job (`\nasa-wallpaper\Refresh`) running headlessly without flashing a console window, catching up missed runs after sleep and running on battery power. Run output is logged to `%LOCALAPPDATA%\nasa-wallpaper\schedule.log`.
+* **Linux:** Installs user-level `systemd --user` units (`nasa-wallpaper.service` and `nasa-wallpaper.timer`) under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`. On non-systemd systems, `schedule install` prints an equivalent `crontab` line. For minimal window managers started via `startx` (such as `i3`), ensure your `.xinitrc` runs `systemctl --user import-environment DISPLAY XAUTHORITY` so `systemd --user` inherits your display session.
 
 ### ℹ️ APOD notes
 

@@ -26,6 +26,8 @@ extern crate wallpaper;
 #[macro_use]
 extern crate serde_derive;
 
+mod schedule;
+
 use chrono::prelude::*;
 use chrono_tz::Tz;
 use chrono_tz::US::Eastern;
@@ -770,6 +772,7 @@ fn cli() -> Command {
                 ),
         )
         .subcommand(Command::new("license").about("Print the license of this program"))
+        .subcommand(schedule::command())
         .arg(
             Arg::new("mode")
                 .short('m')
@@ -878,6 +881,12 @@ fn main() {
         }
         Some(("license", _)) => {
             print_license();
+        }
+        Some(("schedule", sub_matches)) => {
+            if let Err(err) = schedule::dispatch(sub_matches, &cli()) {
+                eprintln!("{}", format!("Error: {err}").red());
+                process::exit(1);
+            }
         }
         _ => {}
     }
@@ -1245,5 +1254,194 @@ mod tests {
         request.join().unwrap();
         assert!(err.contains("404"), "{err}");
         assert!(!temp_dir.exists());
+    }
+
+    #[test]
+    fn schedule_parses_daily_time_and_intervals() {
+        assert_eq!(schedule::parse_daily_time("09:00").unwrap(), (9, 0));
+        assert_eq!(schedule::parse_daily_time("00:00").unwrap(), (0, 0));
+        assert_eq!(schedule::parse_daily_time("23:59").unwrap(), (23, 59));
+        for bad in ["9:00", "24:00", "12:60", "ab:cd", "1200", ""] {
+            assert!(schedule::parse_daily_time(bad).is_err(), "{bad}");
+        }
+
+        let m = schedule::parse_interval("30m").unwrap();
+        assert_eq!(m.to_iso8601(), "PT30M");
+        assert_eq!(m.to_systemd(), "30m");
+
+        let h = schedule::parse_interval("2H").unwrap();
+        assert_eq!(h.to_iso8601(), "PT2H");
+        assert_eq!(h.to_systemd(), "2h");
+
+        let d = schedule::parse_interval("1d").unwrap();
+        assert_eq!(d.to_iso8601(), "P1D");
+        assert_eq!(d.to_systemd(), "1d");
+
+        for bad in ["0m", "0h", "32d", "10s", "abc", "", "5"] {
+            assert!(schedule::parse_interval(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn schedule_validates_forwarded_cli_arguments() {
+        let root = cli();
+        assert_eq!(
+            schedule::validate_forwarded_args(&root, &[]).unwrap(),
+            vec!["apod"]
+        );
+        assert_eq!(
+            schedule::validate_forwarded_args(
+                &root,
+                &[
+                    "--mode".to_owned(),
+                    "fit".to_owned(),
+                    "nasa_image".to_owned(),
+                    "-q".to_owned(),
+                    "nebula".to_owned(),
+                ]
+            )
+            .unwrap(),
+            vec!["--mode", "fit", "nasa_image", "-q", "nebula"]
+        );
+        assert_eq!(
+            schedule::validate_forwarded_args(&root, &["-a".to_owned(), "--low".to_owned()])
+                .unwrap(),
+            vec!["apod", "--low"]
+        );
+
+        // Rejects invalid flags, recursive schedule, and non-wallpaper subcommands.
+        assert!(schedule::validate_forwarded_args(
+            &root,
+            &["apod".to_owned(), "--key".to_owned(), "bad".to_owned()]
+        )
+        .is_err());
+        assert!(schedule::validate_forwarded_args(
+            &root,
+            &["schedule".to_owned(), "status".to_owned()]
+        )
+        .is_err());
+        assert!(schedule::validate_forwarded_args(&root, &["license".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn windows_task_xml_renders_triggers_and_escapes_arguments() {
+        let exe = Path::new(r#"C:\Program Files\NASA & Space\nasa-wallpaper.exe"#);
+        let daily_cfg = schedule::ScheduleConfig {
+            trigger: schedule::ScheduleTrigger::Daily { hour: 9, minute: 30 },
+            on_logon: true,
+            args: vec![
+                "--mode".to_owned(),
+                "fit".to_owned(),
+                "nasa_image".to_owned(),
+                "-q".to_owned(),
+                r#"deep "space" & <nebula>"#.to_owned(),
+            ],
+        };
+        let xml = schedule::windows::render_task_xml(exe, &daily_cfg, Some(r"HOST\Alice"));
+        assert!(xml.contains("<CalendarTrigger>"));
+        assert!(xml.contains("<StartBoundary>2026-01-01T09:30:00</StartBoundary>"));
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<UserId>HOST\\Alice</UserId>"));
+        assert!(xml.contains("<Delay>PT45S</Delay>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("NASA &amp; Space"));
+        assert!(xml.contains("&lt;nebula&gt;"));
+
+        let utf16 = schedule::windows::encode_utf16le_with_bom(&xml);
+        assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
+
+        let every_cfg = schedule::ScheduleConfig {
+            trigger: schedule::ScheduleTrigger::Every(schedule::parse_interval("2h").unwrap()),
+            on_logon: false,
+            args: vec!["apod".to_owned()],
+        };
+        let every_xml = schedule::windows::render_task_xml(exe, &every_cfg, None);
+        assert!(every_xml.contains("<TimeTrigger>"));
+        assert!(every_xml.contains("<Interval>PT2H</Interval>"));
+        assert!(!every_xml.contains("<LogonTrigger>"));
+    }
+
+    #[test]
+    fn linux_systemd_units_and_escaping_render_cleanly() {
+        assert_eq!(
+            schedule::linux::systemd_user_dir_from(Some("/custom/config"), Some("/home/u")),
+            Some(PathBuf::from("/custom/config").join("systemd").join("user"))
+        );
+        assert_eq!(
+            schedule::linux::systemd_user_dir_from(None, Some("/home/u")),
+            Some(
+                PathBuf::from("/home/u")
+                    .join(".config")
+                    .join("systemd")
+                    .join("user")
+            )
+        );
+
+        let exe = Path::new("/opt/my tools/nasa-wallpaper");
+        let cfg = schedule::ScheduleConfig {
+            trigger: schedule::ScheduleTrigger::Daily { hour: 8, minute: 15 },
+            on_logon: true,
+            args: vec![
+                "nasa_image".to_owned(),
+                "-q".to_owned(),
+                r#"100% "moon" \stars"#.to_owned(),
+            ],
+        };
+        let service = schedule::linux::render_service_unit(exe, &cfg);
+        assert!(service.contains("Type=oneshot"));
+        assert!(service.contains("After=graphical-session.target network-online.target"));
+        assert!(service.contains(
+            r#"ExecStart="/opt/my tools/nasa-wallpaper" nasa_image -q "100%% \"moon\" \\stars""#
+        ));
+
+        let timer = schedule::linux::render_timer_unit(&cfg);
+        assert!(timer.contains("OnCalendar=*-*-* 08:15:00"));
+        assert!(timer.contains("OnStartupSec=1m"));
+        assert!(timer.contains("Persistent=true"));
+
+        let every_cfg = schedule::ScheduleConfig {
+            trigger: schedule::ScheduleTrigger::Every(schedule::parse_interval("45m").unwrap()),
+            on_logon: false,
+            args: vec!["apod".to_owned()],
+        };
+        let every_timer = schedule::linux::render_timer_unit(&every_cfg);
+        assert!(every_timer.contains("OnActiveSec=1m"));
+        assert!(every_timer.contains("OnUnitActiveSec=45m"));
+        assert!(!every_timer.contains("OnStartupSec="));
+
+        let cron = schedule::linux::format_crontab_fallback(exe, &every_cfg);
+        assert!(cron.starts_with("*/45 * * * * "));
+        assert!(cron.contains("'/opt/my tools/nasa-wallpaper' apod"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_task_scheduler_lifecycle_install_status_uninstall() {
+        let task_name = format!(r"\nasa-wallpaper\Test-{}", process::id());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = schedule::windows::uninstall_task(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(task_name.clone());
+
+        let cfg = schedule::ScheduleConfig {
+            trigger: schedule::ScheduleTrigger::Daily { hour: 9, minute: 0 },
+            on_logon: true,
+            args: vec!["apod".to_owned(), "--low".to_owned()],
+        };
+        schedule::windows::install_task(&task_name, &cfg).unwrap();
+
+        let status = schedule::windows::query_status(&task_name).unwrap();
+        assert!(status.contains(&task_name), "{status}");
+        assert!(!status.contains("Not installed"), "{status}");
+
+        schedule::windows::uninstall_task(&task_name).unwrap();
+        let after = schedule::windows::query_status(&task_name).unwrap();
+        assert!(after.contains("Not installed"), "{after}");
     }
 }
