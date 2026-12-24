@@ -106,6 +106,33 @@ The compiled binary will be available under `target/release/`.
   nasa-wallpaper help
   ```
 
+### ⏰ Automatic Scheduling (Windows & Linux)
+
+You can schedule `nasa-wallpaper` to refresh your desktop background automatically without administrator/root privileges:
+
+* **Daily refresh** at 09:00 local time (default):
+
+  ```bash
+  nasa-wallpaper schedule install --daily 09:00 -- apod
+  ```
+
+* **Recurring interval** with custom options (and optional logon/login trigger):
+
+  ```bash
+  nasa-wallpaper schedule install --every 1h --on-logon -- --mode fit nasa_image -q nebula
+  ```
+
+* **Inspect status** or **remove** the schedule:
+
+  ```bash
+  nasa-wallpaper schedule status
+  nasa-wallpaper schedule uninstall
+  ```
+
+**Platform notes:**
+* **Windows:** Registers a per-user Task Scheduler job (`\nasa-wallpaper\Refresh`) running headlessly without flashing a console window, catching up missed runs after sleep and running on battery power. Run output is logged to `%LOCALAPPDATA%\nasa-wallpaper\schedule.log`.
+* **Linux:** Installs user-level `systemd --user` units (`nasa-wallpaper.service` and `nasa-wallpaper.timer`) under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`. On non-systemd systems, `schedule install` prints an equivalent `crontab` line. For minimal window managers started via `startx` (such as `i3`), ensure your `.xinitrc` runs `systemctl --user import-environment DISPLAY XAUTHORITY` so `systemd --user` inherits your display session.
+
 ### ℹ️ APOD notes
 
 On **September 29, 2026**, NASA moved APOD from `apod.nasa.gov` to [science.nasa.gov/apod](https://science.nasa.gov/apod/) and the old `api.nasa.gov` APOD API stopped working. nasa-wallpaper now uses NASA Science's [APOD API](https://science.nasa.gov/wp-json/wp/v2/apod-basic/140918), which brings a few changes:
