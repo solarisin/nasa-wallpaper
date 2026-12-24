@@ -18,3 +18,8 @@ wallpaper.jpg
 
 # Vagrant
 .vagrant
+
+.env
+
+# Logs
+*.log

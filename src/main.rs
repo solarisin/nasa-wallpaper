@@ -26,17 +26,18 @@ extern crate wallpaper;
 #[macro_use]
 extern crate serde_derive;
 
-use core::option::Option;
 use chrono::prelude::*;
 use chrono_tz::Tz;
 use chrono_tz::US::Eastern;
 use clap::{builder::PossibleValue, Arg, Command, ValueEnum};
 use colored::*;
-use rand::Rng;
+use rand::RngExt;
 use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 
 const LICENSE_TEXT: &str = r#"
@@ -53,7 +54,7 @@ const LICENSE_TEXT: &str = r#"
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 "#;
 
-const VERSION: &str = "2.1.1";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MSG_DONE: &str = "Done";
 const MSG_CHANGING: &str = "Changing wallpaper...";
 
@@ -434,9 +435,213 @@ fn get_nasa_image(
     }
 }
 
+/// Returns the platform-appropriate cache directory for downloaded wallpapers.
+fn wallpaper_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app_data)
+                .join("nasa-wallpaper")
+                .join("cache");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("nasa-wallpaper");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("nasa-wallpaper");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("nasa-wallpaper");
+        }
+    }
+    std::env::temp_dir().join("nasa-wallpaper")
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extension_from_content_type(content_type: Option<&str>) -> Option<&'static str> {
+    let mime = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/tiff" => Some("tiff"),
+        _ => None,
+    }
+}
+
+fn normalize_image_extension(ext: &str) -> Option<String> {
+    let lower = ext.to_ascii_lowercase();
+    match lower.as_str() {
+        "jpg" | "jpeg" | "png" | "bmp" | "webp" | "gif" | "tif" | "tiff" => Some(lower),
+        _ => None,
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Builds a Windows-safe filename from an image URL and optional HTTP `Content-Type`.
+fn sanitize_wallpaper_filename(image_url: &str, content_type: Option<&str>) -> String {
+    const MAX_STEM_CHARS: usize = 120;
+
+    let raw_segment = reqwest::Url::parse(image_url)
+        .ok()
+        .and_then(|url| {
+            url.path_segments()
+                .and_then(|mut segments| segments.rfind(|s| !s.is_empty()).map(str::to_owned))
+        })
+        .map(|segment| percent_decode_lossy(&segment))
+        .unwrap_or_default();
+
+    let (raw_stem, ext) = match raw_segment.rsplit_once('.') {
+        Some((stem_part, ext_part)) => match normalize_image_extension(ext_part) {
+            Some(valid_ext) => (stem_part, valid_ext),
+            None => (
+                raw_segment.as_str(),
+                extension_from_content_type(content_type)
+                    .unwrap_or("jpg")
+                    .to_owned(),
+            ),
+        },
+        None => (
+            raw_segment.as_str(),
+            extension_from_content_type(content_type)
+                .unwrap_or("jpg")
+                .to_owned(),
+        ),
+    };
+
+    let sanitized: String = raw_stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let mut stem: String = sanitized
+        .trim_matches([' ', '.'])
+        .chars()
+        .take(MAX_STEM_CHARS)
+        .collect();
+    stem = stem.trim_end_matches([' ', '.']).to_owned();
+
+    if stem.is_empty() {
+        stem = "wallpaper".to_owned();
+    } else if is_windows_reserved_name(&stem) {
+        stem = format!("nasa_{stem}");
+    }
+
+    format!("{stem}.{ext}")
+}
+
+/// Downloads an image URL to a Windows-safe path inside `dir` using an atomic rename.
+fn download_wallpaper_to_dir(image_url: &str, dir: &Path) -> WallpaperResult<PathBuf> {
+    let response = reqwest::blocking::get(image_url)
+        .map_err(|err| format!("Failed to download wallpaper: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Failed to download wallpaper: HTTP {status}").into());
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .bytes()
+        .map_err(|err| format!("Failed to read wallpaper image bytes: {err}"))?;
+
+    fs::create_dir_all(dir)?;
+    let filename = sanitize_wallpaper_filename(image_url, content_type.as_deref());
+    let target = dir.join(&filename);
+    let unique: u64 = rand::rng().random();
+    let tmp_path = dir.join(format!(".{filename}.{}.{unique:016x}.tmp", process::id()));
+
+    fs::write(&tmp_path, &bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(target)
+}
+
 /// Downloads the selected image and applies the existing wallpaper mode.
 fn set_wallpaper(image_url: &str, mode: &Mode) -> WallpaperResult<()> {
-    wallpaper::set_from_url(image_url)?;
+    let cache_dir = wallpaper_cache_dir();
+    let path = download_wallpaper_to_dir(image_url, &cache_dir)?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("Wallpaper cache path is not valid UTF-8: {}", path.display()))?;
+    wallpaper::set_from_path(path_str)?;
     wallpaper::set_mode(conv_mode(mode))?;
     Ok(())
 }
@@ -665,9 +870,11 @@ fn main() {
             );
             println!("{}", nasa_image);
             println!("{}", MSG_CHANGING.yellow());
-            wallpaper::set_from_url(&nasa_image.url).unwrap();
-            wallpaper::set_mode(conv_mode(mode)).unwrap();
-            println!("{}", MSG_DONE.green());
+            if let Err(err) = set_wallpaper(&nasa_image.url, mode) {
+                eprintln!("{}", format!("Warning: {err}").yellow());
+            } else {
+                println!("{}", MSG_DONE.green());
+            }
         }
         Some(("license", _)) => {
             print_license();
@@ -898,6 +1105,44 @@ mod tests {
     }
 
 
+    fn serve_bytes(
+        status: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let status = status.to_owned();
+        let content_type = content_type.to_owned();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+            String::from_utf8(request)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        (base, handle)
+    }
+
     #[test]
     fn removed_key_options_are_rejected() {
         for removed in ["--key", "-k"] {
@@ -906,5 +1151,99 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
+    }
+
+    #[test]
+    fn cli_version_matches_cargo_package_version() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn sanitize_filename_strips_apod_query_strings_and_decodes_names() {
+        let filename = sanitize_wallpaper_filename(ASSET, Some("image/jpeg"));
+        assert_eq!(filename, "Moon Trail.jpg");
+        assert!(!filename.contains('?') && !filename.contains('&'));
+
+        let encoded = "https://assets.science.nasa.gov/content/dam/science/Moon%20Trail%2BStars.jpg?w=1824&h=1037&fit=crop";
+        assert_eq!(
+            sanitize_wallpaper_filename(encoded, None),
+            "Moon Trail+Stars.jpg"
+        );
+    }
+
+    #[test]
+    fn sanitize_filename_handles_missing_extension_reserved_names_and_long_paths() {
+        assert_eq!(
+            sanitize_wallpaper_filename("https://example.com/apod/image?w=1280", Some("image/png; charset=binary")),
+            "image.png"
+        );
+        assert_eq!(
+            sanitize_wallpaper_filename("https://example.com/apod/image", None),
+            "image.jpg"
+        );
+        assert_eq!(
+            sanitize_wallpaper_filename("https://example.com/CON.jpg", None),
+            "nasa_CON.jpg"
+        );
+        assert_eq!(
+            sanitize_wallpaper_filename("https://example.com/lpt1.tar.png", None),
+            "nasa_lpt1.tar.png"
+        );
+        assert_eq!(
+            sanitize_wallpaper_filename("https://example.com/a:b*c%3Fd%3Ce%3Ef%7Cg.png", None),
+            "a_b_c_d_e_f_g.png"
+        );
+        assert_eq!(
+            sanitize_wallpaper_filename("https://example.com/", Some("image/webp")),
+            "wallpaper.webp"
+        );
+
+        let long_name = format!("https://example.com/{}.jpg?w=100", "a".repeat(250));
+        let sanitized = sanitize_wallpaper_filename(&long_name, None);
+        assert!(sanitized.ends_with(".jpg"));
+        assert!(sanitized.len() <= 124);
+    }
+
+    #[test]
+    fn download_wallpaper_writes_bytes_to_windows_safe_path() {
+        let payload = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42];
+        let (base, request) = serve_bytes("200 OK", "image/png", payload.clone());
+        let url = format!(
+            "{base}/dynamicimage/assets/Moon%20Trail.png?w=1824&h=1037&fit=crop&crop=faces%2Cfocalpoint"
+        );
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nasa-wallpaper-test-{}-{}",
+            process::id(),
+            rand::rng().random::<u64>()
+        ));
+
+        let saved_path = download_wallpaper_to_dir(&url, &temp_dir).unwrap();
+        let req_line = request.join().unwrap();
+        assert!(req_line.starts_with("GET /dynamicimage/assets/Moon%20Trail.png?w=1824"));
+        assert_eq!(
+            saved_path.file_name().and_then(OsStr::to_str),
+            Some("Moon Trail.png")
+        );
+        assert_eq!(fs::read(&saved_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn download_wallpaper_returns_error_on_http_failure() {
+        let (base, request) = serve_bytes("404 Not Found", "text/plain", b"missing".to_vec());
+        let url = format!("{base}/missing.jpg?w=800");
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nasa-wallpaper-test-err-{}-{}",
+            process::id(),
+            rand::rng().random::<u64>()
+        ));
+
+        let err = download_wallpaper_to_dir(&url, &temp_dir)
+            .unwrap_err()
+            .to_string();
+        request.join().unwrap();
+        assert!(err.contains("404"), "{err}");
+        assert!(!temp_dir.exists());
     }
 }
