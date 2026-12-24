@@ -25,10 +25,34 @@ You can choose images from:
 ---
 
 ## ⚡ Installation
-- **Crates**: `cargo install nasa-wallpaper`
-- **Manual**: download the executable that matches your operating system and architecture from the [Releases](https://github.com/davidpob99/nasa-wallpaper/releases) page or downloa d
-Open a terminal and simply run it.
-- **Arch Linux**: you can install it directly from the [AUR](https://aur.archlinux.org/packages/nasa-wallpaper/).
+
+* **Windows (PowerShell):**
+
+  ```powershell
+  irm https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.ps1 | iex
+  ```
+
+  Uninstall:
+
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.ps1))) -Uninstall
+  ```
+
+* **Linux & macOS (`curl | sh`):**
+
+  ```sh
+  curl -fsSL https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.sh | sh
+  ```
+
+  Uninstall:
+
+  ```sh
+  curl -fsSL https://github.com/solarisin/nasa-wallpaper/releases/latest/download/install.sh | sh -s -- --uninstall
+  ```
+
+* **Crates:** `cargo install nasa-wallpaper`
+* **Manual:** download the executable for your OS and architecture from the [Releases](https://github.com/solarisin/nasa-wallpaper/releases) page.
+* **Arch Linux:** install directly from the [AUR](https://aur.archlinux.org/packages/nasa-wallpaper/).
 
 ---
 
