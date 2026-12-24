@@ -12,7 +12,7 @@ clap = "4.5.54"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = "1.0.228"
 serde_derive = "1.0.203"
-wallpaper = { package = "wallpaper-ng", version = "0.1.0", features = ["from_url"]}
+wallpaper = { package = "wallpaper-ng", version = "0.1.2" }
 colored = "3.0.0"
 chrono = "0.4.42"
 chrono-tz = "0.10.4"
