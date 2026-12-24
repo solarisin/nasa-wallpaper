@@ -31,7 +31,7 @@ use chrono_tz::Tz;
 use chrono_tz::US::Eastern;
 use clap::{builder::PossibleValue, Arg, Command, ValueEnum};
 use colored::*;
-use rand::Rng;
+use rand::RngExt;
 use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
