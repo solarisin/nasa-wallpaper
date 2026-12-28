@@ -189,16 +189,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin: nasa-wallpaper.exe
             name: nasa-wallpaper-Windows-x86_64.zip
-          - os_name: macOS-x86_64
-            os: macOS-latest
-            target: x86_64-apple-darwin
-            bin: nasa-wallpaper
-            name: nasa-wallpaper-Darwin-x86_64.tar.gz
-          - os_name: macOS-aarch64
-            os: macOS-latest
-            target: aarch64-apple-darwin
-            bin: nasa-wallpaper
-            name: nasa-wallpaper-Darwin-aarch64.tar.gz
 
     steps:
       - uses: actions/checkout@v4
