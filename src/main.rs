@@ -59,6 +59,9 @@ const LICENSE_TEXT: &str = r#"
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MSG_DONE: &str = "Done";
 const MSG_CHANGING: &str = "Changing wallpaper...";
+const NASA_IMAGE_API_URL: &str = "https://images-api.nasa.gov/search";
+const NASA_IMAGE_PAGE_SIZE: usize = 100;
+const NASA_IMAGE_MAX_PAGE: usize = 100;
 
 type WallpaperResult<T> = Result<T, Box<dyn Error>>;
 
@@ -165,7 +168,7 @@ impl fmt::Display for Apod {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct NasaImage {
     nasa_id: String,
     title: String,
@@ -327,12 +330,36 @@ fn apod_image_url(apod: &Apod, low: bool) -> WallpaperResult<Option<Cow<'_, str>
     Ok(Some(Cow::Owned(url.into())))
 }
 
+/// Returns the last available page; NASA pages start at 1 and stop at 100.
+fn last_nasa_image_page(num_hits: usize) -> usize {
+    num_hits
+        .div_ceil(NASA_IMAGE_PAGE_SIZE)
+        .clamp(1, NASA_IMAGE_MAX_PAGE)
+}
+
+/// Fetches NASA Image Library JSON, preserving the API's error reason.
+fn fetch_nasa_image_json(url: &str) -> WallpaperResult<json::JsonValue> {
+    let response = reqwest::blocking::get(url)?;
+    let status = response.status();
+    let body = response.text()?;
+    if !status.is_success() {
+        let reason = json::parse(&body)
+            .ok()
+            .and_then(|error| error["reason"].as_str().map(str::to_owned));
+        let message = match reason {
+            Some(reason) => format!("NASA Image API error ({}): {reason}", status.as_u16()),
+            None => format!("NASA Image API error ({status})"),
+        };
+        return Err(message.into());
+    }
+    json::parse(&body)
+        .map_err(|error| format!("Invalid NASA Image API response: {error}").into())
+}
+
 /// Fetches a random image from the NASA Image and Video Library.
 ///
-/// This performs a search against `https://images-api.nasa.gov/search` and then
-/// chooses a random result (potentially from a random page).
-///
 /// # Arguments
+/// - `base_url`: Search endpoint; injectable for local HTTP tests.
 /// - `q`: Free text search terms.
 /// - `center`: NASA center which published the media.
 /// - `location`: Terms to search for in “Location” fields.
@@ -342,18 +369,12 @@ fn apod_image_url(apod: &Apod, low: bool) -> WallpaperResult<Option<Cow<'_, str>
 /// - `year_start`: Start year for results (`YYYY`).
 /// - `year_end`: End year for results (`YYYY`).
 ///
-/// # Returns
-/// A [`NasaImage`] struct containing the selected item's metadata and a direct URL.
-///
-/// # Panics
-/// This function uses `expect`/`unwrap` internally and may panic on network,
-/// parsing, or response-shape errors.
-///
-/// # Exits
-/// If the search yields zero results, this prints a message and terminates the
-/// process with a non-zero exit code.
+/// # Errors
+/// Returns an error if a request fails, the search yields no results or the
+/// response does not have the expected shape.
 #[allow(clippy::too_many_arguments)]
 fn get_nasa_image(
+    base_url: &str,
     q: &str,
     center: &str,
     location: &str,
@@ -362,79 +383,68 @@ fn get_nasa_image(
     title: &str,
     year_start: &str,
     year_end: &str,
-) -> NasaImage {
-    let mut request_url = format!(
-        "https://images-api.nasa.gov/search?media_type=image&q={q}&center={center}&location={location}&nasa_id={nasa_id}&photographer={photographer}&title={title}&year_start={year_start}&year_end={year_end}",
-        q = q,
-        center = center,
-        location = location,
-        nasa_id = nasa_id,
-        photographer = photographer,
-        title = title,
-        year_start = year_start,
-        year_end = year_end
-    );
+) -> WallpaperResult<NasaImage> {
+    let mut request_url = reqwest::Url::parse(base_url)
+        .map_err(|err| format!("Invalid NASA Image API URL '{base_url}': {err}"))?;
+    request_url
+        .query_pairs_mut()
+        .append_pair("media_type", "image")
+        .append_pair("q", q)
+        .append_pair("center", center)
+        .append_pair("location", location)
+        .append_pair("nasa_id", nasa_id)
+        .append_pair("photographer", photographer)
+        .append_pair("title", title)
+        .append_pair("year_start", year_start)
+        .append_pair("year_end", year_end);
 
-    let response_text = reqwest::blocking::get(&request_url)
-        .expect("Failed to fetch NASA image")
-        .text()
-        .unwrap();
-    let mut response_json = json::parse(&response_text).unwrap();
-
-    let num_hits = response_json["collection"]["metadata"]["total_hits"]
+    let search = fetch_nasa_image_json(request_url.as_str())?;
+    let num_hits = search["collection"]["metadata"]["total_hits"]
         .as_usize()
-        .unwrap_or(0);
+        .ok_or("Unexpected NASA Image API response: missing total_hits")?;
 
-    print!("Number of results: {}, {}", num_hits, request_url);
+    println!("Number of results: {num_hits}, {request_url}");
     if num_hits == 0 {
-        println!("Couldn't find the file you're looking for. Try another tag.");
-        process::exit(0x0100);
+        return Err("Couldn't find the file you're looking for. Try another tag.".into());
     }
 
-    let pages = if (num_hits / 100) - 1 <= 100 {
-        (num_hits / 100) - 1
-    } else {
-        100
-    };
     let mut rng = rand::rng();
-    let index_page = rng.random_range(0..=pages);
-    request_url.push_str(&format!("&page={}", index_page));
+    let page = rng.random_range(1..=last_nasa_image_page(num_hits));
+    let mut page_url = request_url.clone();
+    page_url
+        .query_pairs_mut()
+        .append_pair("page", &page.to_string());
+    let results = fetch_nasa_image_json(page_url.as_str())?;
 
-    let response_text = reqwest::blocking::get(&request_url)
-        .expect("Failed to fetch NASA image page")
-        .text()
-        .unwrap();
-    response_json = json::parse(&response_text).unwrap();
-
-    let index = if num_hits < 7 {
-        num_hits - 1
-    } else {
-        rng.random_range(0..100)
-    };
-    let items = &response_json["collection"]["items"];
-    let item = &items[index];
-    let data = &item["data"][0];
-    let url_collection = item["href"].as_str().unwrap();
-
-    let response_collection = json::parse(
-        &reqwest::blocking::get(url_collection)
-            .unwrap()
-            .text()
-            .unwrap(),
-    )
-    .unwrap();
-
-    let mut date = data["date_created"].as_str().unwrap().to_owned();
-    date.truncate(10);
-
-    NasaImage {
-        nasa_id: data["nasa_id"].as_str().unwrap().to_owned(),
-        title: data["title"].as_str().unwrap().to_owned(),
-        center: data["center"].as_str().unwrap().to_owned(),
-        description: data["description"].as_str().unwrap().to_owned(),
-        date,
-        url: response_collection[0].as_str().unwrap().to_owned(),
+    let items = &results["collection"]["items"];
+    if !items.is_array() {
+        return Err("Unexpected NASA Image API response: missing items".into());
     }
+    if items.is_empty() {
+        return Err(format!("The NASA Image API returned no items for page {page}").into());
+    }
+    // A page can contain fewer than 100 items, including the last page.
+    let item = &items[rng.random_range(0..items.len())];
+    let data = &item["data"][0];
+    let collection_url = item["href"]
+        .as_str()
+        .ok_or("Unexpected NASA Image API response: missing href")?;
+    let collection = fetch_nasa_image_json(collection_url)?;
+    let url = collection[0]
+        .as_str()
+        .ok_or("The selected NASA image has no files")?
+        .to_owned();
+
+    // Missing display-only metadata does not make an image unusable.
+    let field = |name: &str| data[name].as_str().unwrap_or_default().to_owned();
+    Ok(NasaImage {
+        nasa_id: field("nasa_id"),
+        title: field("title"),
+        center: field("center"),
+        description: field("description"),
+        date: field("date_created").chars().take(10).collect(),
+        url,
+    })
 }
 
 /// Returns the platform-appropriate cache directory for downloaded wallpapers.
@@ -861,7 +871,8 @@ fn main() {
                 .map(|s| s.as_str())
                 .unwrap_or(&est_year_str);
 
-            let nasa_image = get_nasa_image(
+            let nasa_image = match get_nasa_image(
+                NASA_IMAGE_API_URL,
                 q,
                 center,
                 location,
@@ -870,7 +881,13 @@ fn main() {
                 title,
                 year_start,
                 year_end,
-            );
+            ) {
+                Ok(image) => image,
+                Err(err) => {
+                    eprintln!("{}", format!("Error: {err}").red());
+                    process::exit(1);
+                }
+            };
             println!("{}", nasa_image);
             println!("{}", MSG_CHANGING.yellow());
             if let Err(err) = set_wallpaper(&nasa_image.url, mode) {
@@ -1150,6 +1167,215 @@ mod tests {
                 .to_owned()
         });
         (base, handle)
+    }
+
+    fn serve_nasa_responses(
+        responses: impl FnOnce(&str) -> Vec<(&'static str, String)>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let responses = responses(&base);
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                requests.push(
+                    String::from_utf8(request)
+                        .unwrap()
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+            requests
+        });
+        (base, handle)
+    }
+
+    fn search_nasa_image(base: &str) -> WallpaperResult<NasaImage> {
+        get_nasa_image(base, "earth", "", "", "", "", "", "1900", "2026")
+    }
+
+    #[test]
+    fn nasa_image_page_limits_cover_partial_pages_and_api_limit() {
+        for (hits, expected) in [
+            (1, 1),
+            (56, 1),
+            (100, 1),
+            (101, 2),
+            (123, 2),
+            (380, 4),
+            (10_000, 100),
+            (41_339, 100),
+            (usize::MAX, 100),
+        ] {
+            assert_eq!(last_nasa_image_page(hits), expected, "{hits} hits");
+        }
+    }
+
+    #[test]
+    fn nasa_image_search_handles_few_results_and_short_pages() {
+        for hits in [1, 6, 7, 56, 100, 123, 380, 41_339] {
+            let (base, requests) = serve_nasa_responses(|base| {
+                let item = json::object! {
+                    href: format!("{base}/collection.json"),
+                    data: [{
+                        nasa_id: "ID1",
+                        title: "Earth",
+                        center: "JPL",
+                        description: "Our planet",
+                        date_created: "2020-01-02T00:00:00Z",
+                    }],
+                };
+                vec![
+                    ("200 OK", json::object! {
+                        collection: { metadata: { total_hits: hits } },
+                    }.dump()),
+                    ("200 OK", json::object! {
+                        collection: { items: [item] },
+                    }.dump()),
+                    ("200 OK", r#"["https://example.com/earth.jpg"]"#.to_owned()),
+                ]
+            });
+            let image = search_nasa_image(&base).unwrap();
+            let requests = requests.join().unwrap();
+            let target = requests[1].split_whitespace().nth(1).unwrap();
+            let url = reqwest::Url::parse(&format!("{base}{target}")).unwrap();
+            let page = url.query_pairs()
+                .find(|(name, _)| name == "page")
+                .unwrap().1.parse::<usize>().unwrap();
+            assert!((1..=last_nasa_image_page(hits)).contains(&page));
+            assert_eq!(requests[2], "GET /collection.json HTTP/1.1");
+            assert_eq!(image.nasa_id, "ID1");
+            assert_eq!(image.title, "Earth");
+            assert_eq!(image.center, "JPL");
+            assert_eq!(image.description, "Our planet");
+            assert_eq!(image.date, "2020-01-02");
+            assert_eq!(image.url, "https://example.com/earth.jpg");
+        }
+    }
+
+    #[test]
+    fn nasa_image_search_reports_search_failures() {
+        for (status, body, expected) in [
+            ("200 OK", r#"{"collection":{"metadata":{"total_hits":0}}}"#, "Couldn't find the file"),
+            ("200 OK", "{}", "missing total_hits"),
+            ("200 OK", "<html>not json</html>", "Invalid NASA Image API response"),
+            ("400 Bad Request", r#"{"reason":"Unacceptable value year_start=abc."}"#, "NASA Image API error (400): Unacceptable value year_start=abc."),
+            ("503 Service Unavailable", "temporarily unavailable", "NASA Image API error (503 Service Unavailable)"),
+        ] {
+            let (base, request) = serve(status, body.to_owned());
+            let error = search_nasa_image(&base).unwrap_err().to_string();
+            request.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn nasa_image_search_rejects_unusable_pages_and_collections() {
+        for (page, collection, expected) in [
+            ("{}", None, "missing items"),
+            (r#"{"collection":{"items":[]}}"#, None, "no items for page 1"),
+            (r#"{"collection":{"items":[{}]}}"#, None, "missing href"),
+            ("not json", None, "Invalid NASA Image API response"),
+            (r#"{"collection":{"items":[{"href":"COLLECTION_URL","data":[{}]}]}}"#, Some("[]"), "has no files"),
+            (r#"{"collection":{"items":[{"href":"COLLECTION_URL","data":[{}]}]}}"#, Some("[null]"), "has no files"),
+            (r#"{"collection":{"items":[{"href":"COLLECTION_URL","data":[{}]}]}}"#, Some("not json"), "Invalid NASA Image API response"),
+        ] {
+            let (base, requests) = serve_nasa_responses(|base| {
+                let mut responses = vec![
+                    ("200 OK", r#"{"collection":{"metadata":{"total_hits":1}}}"#.to_owned()),
+                    ("200 OK", page.replace("COLLECTION_URL", &format!("{base}/collection.json"))),
+                ];
+                if let Some(collection) = collection {
+                    responses.push(("200 OK", collection.to_owned()));
+                }
+                responses
+            });
+            let error = search_nasa_image(&base).unwrap_err().to_string();
+            requests.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn nasa_image_search_allows_missing_display_metadata() {
+        let (base, requests) = serve_nasa_responses(|base| vec![
+            ("200 OK", r#"{"collection":{"metadata":{"total_hits":1}}}"#.to_owned()),
+            ("200 OK", json::object! {
+                collection: { items: [{ href: format!("{base}/collection.json") }] },
+            }.dump()),
+            ("200 OK", r#"["https://example.com/earth.jpg"]"#.to_owned()),
+        ]);
+        let image = search_nasa_image(&base).unwrap();
+        requests.join().unwrap();
+        assert_eq!(image.url, "https://example.com/earth.jpg");
+        assert!(image.nasa_id.is_empty() && image.title.is_empty() && image.center.is_empty());
+        assert!(image.description.is_empty() && image.date.is_empty());
+    }
+
+    #[test]
+    fn nasa_image_search_encodes_reserved_query_characters() {
+        let (base, requests) = serve_nasa_responses(|base| {
+            vec![
+                ("200 OK", r#"{"collection":{"metadata":{"total_hits":1}}}"#.to_owned()),
+                (
+                    "200 OK",
+                    json::object! {
+                        collection: { items: [{ href: format!("{base}/collection.json") }] },
+                    }
+                    .dump(),
+                ),
+                ("200 OK", r#"["https://example.com/nebula.jpg"]"#.to_owned()),
+            ]
+        });
+
+        let image = get_nasa_image(
+            &base,
+            "black hole & galaxy #1",
+            "JPL",
+            "Mars?+100%",
+            "",
+            "A & B",
+            "Stars & Stripes",
+            "1900",
+            "2026",
+        )
+        .unwrap();
+        let requests = requests.join().unwrap();
+        assert_eq!(image.url, "https://example.com/nebula.jpg");
+
+        for req_line in [&requests[0], &requests[1]] {
+            let target = req_line.split_whitespace().nth(1).unwrap();
+            let parsed = reqwest::Url::parse(&format!("{base}{target}")).unwrap();
+            let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().collect();
+            assert_eq!(pairs.get("media_type").unwrap(), "image");
+            assert_eq!(pairs.get("q").unwrap(), "black hole & galaxy #1");
+            assert_eq!(pairs.get("location").unwrap(), "Mars?+100%");
+            assert_eq!(pairs.get("photographer").unwrap(), "A & B");
+            assert_eq!(pairs.get("title").unwrap(), "Stars & Stripes");
+        }
+    }
+
+    #[test]
+    fn nasa_image_search_returns_connection_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = search_nasa_image(&base).unwrap_err();
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_connect());
     }
 
     #[test]
