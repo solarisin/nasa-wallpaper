@@ -384,11 +384,21 @@ fn get_nasa_image(
     year_start: &str,
     year_end: &str,
 ) -> WallpaperResult<NasaImage> {
-    let request_url = format!(
-        "{base_url}?media_type=image&q={q}&center={center}&location={location}&nasa_id={nasa_id}&photographer={photographer}&title={title}&year_start={year_start}&year_end={year_end}",
-    );
+    let mut request_url = reqwest::Url::parse(base_url)
+        .map_err(|err| format!("Invalid NASA Image API URL '{base_url}': {err}"))?;
+    request_url
+        .query_pairs_mut()
+        .append_pair("media_type", "image")
+        .append_pair("q", q)
+        .append_pair("center", center)
+        .append_pair("location", location)
+        .append_pair("nasa_id", nasa_id)
+        .append_pair("photographer", photographer)
+        .append_pair("title", title)
+        .append_pair("year_start", year_start)
+        .append_pair("year_end", year_end);
 
-    let search = fetch_nasa_image_json(&request_url)?;
+    let search = fetch_nasa_image_json(request_url.as_str())?;
     let num_hits = search["collection"]["metadata"]["total_hits"]
         .as_usize()
         .ok_or("Unexpected NASA Image API response: missing total_hits")?;
@@ -400,7 +410,11 @@ fn get_nasa_image(
 
     let mut rng = rand::rng();
     let page = rng.random_range(1..=last_nasa_image_page(num_hits));
-    let results = fetch_nasa_image_json(&format!("{request_url}&page={page}"))?;
+    let mut page_url = request_url.clone();
+    page_url
+        .query_pairs_mut()
+        .append_pair("page", &page.to_string());
+    let results = fetch_nasa_image_json(page_url.as_str())?;
 
     let items = &results["collection"]["items"];
     if !items.is_array() {
@@ -1310,6 +1324,49 @@ mod tests {
         assert_eq!(image.url, "https://example.com/earth.jpg");
         assert!(image.nasa_id.is_empty() && image.title.is_empty() && image.center.is_empty());
         assert!(image.description.is_empty() && image.date.is_empty());
+    }
+
+    #[test]
+    fn nasa_image_search_encodes_reserved_query_characters() {
+        let (base, requests) = serve_nasa_responses(|base| {
+            vec![
+                ("200 OK", r#"{"collection":{"metadata":{"total_hits":1}}}"#.to_owned()),
+                (
+                    "200 OK",
+                    json::object! {
+                        collection: { items: [{ href: format!("{base}/collection.json") }] },
+                    }
+                    .dump(),
+                ),
+                ("200 OK", r#"["https://example.com/nebula.jpg"]"#.to_owned()),
+            ]
+        });
+
+        let image = get_nasa_image(
+            &base,
+            "black hole & galaxy #1",
+            "JPL",
+            "Mars?+100%",
+            "",
+            "A & B",
+            "Stars & Stripes",
+            "1900",
+            "2026",
+        )
+        .unwrap();
+        let requests = requests.join().unwrap();
+        assert_eq!(image.url, "https://example.com/nebula.jpg");
+
+        for req_line in [&requests[0], &requests[1]] {
+            let target = req_line.split_whitespace().nth(1).unwrap();
+            let parsed = reqwest::Url::parse(&format!("{base}{target}")).unwrap();
+            let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().collect();
+            assert_eq!(pairs.get("media_type").unwrap(), "image");
+            assert_eq!(pairs.get("q").unwrap(), "black hole & galaxy #1");
+            assert_eq!(pairs.get("location").unwrap(), "Mars?+100%");
+            assert_eq!(pairs.get("photographer").unwrap(), "A & B");
+            assert_eq!(pairs.get("title").unwrap(), "Stars & Stripes");
+        }
     }
 
     #[test]
